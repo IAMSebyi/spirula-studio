@@ -14,6 +14,7 @@
 #include "checkpoint/SplatPly.h"
 #include "core/SphericalBeta.h"
 #include "data/JsonWrite.h"
+#include "data/DataManager.h"
 #include "data/DatasetParser.h"
 #include "data/SparseEdit.h"
 #include "data/Json.h"
@@ -695,6 +696,130 @@ int main(int argc, char** argv) {
                   std::string("region masks: skipping runs of points out of view changes no mask") + (lens ? " (with a lens)" : ""));
         }
 
+        // ---- segment_and_ignore masks keep their sky band across both polarities ----
+        {
+            constexpr uint8_t kBands[6] = {0, 127, 128, 250, 251, 255};
+            std::vector<uint8_t> cam5_box;
+            {
+                int bw = 0, bh = 0, bch = 0;
+                if (stbi_uc* img = stbi_load(boxed[5].c_str(), &bw, &bh, &bch, 1)) {
+                    cam5_box.assign(img, img + (size_t)bw * bh);
+                    stbi_image_free(img);
+                }
+            }
+            const int gw = 125, gh = 125;
+            std::vector<uint8_t> seg_px((size_t)gw * gh);
+            for (int y = 0; y < gh; y++)
+                for (int x = 0; x < gw; x++) seg_px[(size_t)y * gw + x] = kBands[x % 6];
+            const fs::path seg_mask = dir / "seg_mask.png";
+            const fs::path all_seg_mask = dir / "all_seg.png";
+            stbi_write_png(seg_mask.string().c_str(), gw, gh, 1, seg_px.data(), gw);
+            std::vector<uint8_t> all_seg((size_t)gw * gh, 128);
+            stbi_write_png(all_seg_mask.string().c_str(), gw, gh, 1, all_seg.data(), gw);
+
+            ParsedDataset seg_ds = c.ds;
+            seg_ds.mask_filenames.assign((size_t)seg_ds.num_cameras, std::string());
+            seg_ds.mask_filenames[5] = seg_mask.string();
+            seg_ds.mask_filenames[35] = all_seg_mask.string();
+
+            auto load_gray = [](const std::string& path, int& w, int& h) {
+                int ch = 0;
+                std::vector<uint8_t> out;
+                if (stbi_uc* img = stbi_load(path.c_str(), &w, &h, &ch, 1)) {
+                    out.assign(img, img + (size_t)w * h);
+                    stbi_image_free(img);
+                }
+                return out;
+            };
+
+            for (bool flip : {false, true}) {
+                const uint8_t want_drop = flip ? (uint8_t)255 : (uint8_t)0;
+                RegionMaskStats sky_stats, box_stats;
+                const auto sky_files = write_region_masks(
+                    seg_ds, seg_ds.points.xyz.data(), n, inside.data(),
+                    (dir / (flip ? "seg-sky-flip" : "seg-sky")).string(), flip, &sky_stats, nullptr, {}, true);
+                const auto box_files = write_region_masks(
+                    seg_ds, seg_ds.points.xyz.data(), n, inside.data(),
+                    (dir / (flip ? "seg-box-flip" : "seg-box")).string(), flip, &box_stats, &box, {}, true);
+
+                int sw = 0, sh = 0, bw = 0, bh = 0, sw35 = 0, sh35 = 0, bw35 = 0, bh35 = 0;
+                const auto s5 = load_gray(sky_files[5], sw, sh);
+                const auto b5 = load_gray(box_files[5], bw, bh);
+                const auto s35 = load_gray(sky_files[35], sw35, sh35);
+                const auto b35 = load_gray(box_files[35], bw35, bh35);
+                bool sky_ok = sw == gw && sh == gh && (int)cam5_box.size() == gw * gh;
+                bool box_ok = bw == gw && bh == gh && sky_ok;
+                for (int i = 0; i < gw * gh && (sky_ok || box_ok); i++) {
+                    const uint8_t raw = kBands[(i % gw) % 6];
+                    const bool seg = raw >= 128 && raw <= 250;
+                    const uint8_t want_kept = seg ? (uint8_t)128 : ((raw >= 251) ? (uint8_t)255 : (uint8_t)0);
+                    if (sky_ok) sky_ok &= s5[(size_t)i] == want_kept;
+                    if (box_ok) box_ok &= b5[(size_t)i] == (cam5_box[(size_t)i] != 0 ? want_kept : want_drop);
+                }
+                bool empty_ok = sw35 == gw && sh35 == gh && bw35 == gw && bh35 == gh &&
+                                std::all_of(b35.begin(), b35.end(), [&](uint8_t v) { return v == want_drop; }) &&
+                                std::any_of(s35.begin(), s35.end(), [](uint8_t v) { return v == 128; }) &&
+                                sky_stats.empty_frames < box_stats.empty_frames;
+                check(sky_ok && box_ok && empty_ok,
+                      std::string("region masks: segment_and_ignore keeps 128-250 across regions and") +
+                          (flip ? " flipped polarity" : " normal polarity"));
+            }
+
+            // Round-trip through DataManager with skybox segment_and_ignore settings.
+            const fs::path dm_frame = dir / "dm_frame.png";
+            const fs::path dm_user_mask = dir / "dm_user_mask.png";
+            std::vector<uint8_t> frame_rgb(24 * 24 * 3, 100);
+            stbi_write_png(dm_frame.string().c_str(), 24, 24, 3, frame_rgb.data(), 24 * 3);
+            std::vector<uint8_t> tri_px(6 * 6);
+            for (int y = 0; y < 6; y++)
+                for (int x = 0; x < 6; x++) tri_px[(size_t)y * 6 + x] = kBands[x];
+            stbi_write_png(dm_user_mask.string().c_str(), 6, 6, 1, tri_px.data(), 6);
+
+            ParsedDataset dm_ds;
+            dm_ds.num_cameras = 1;
+            dm_ds.camera_models = {0};
+            dm_ds.camera_distortions = {0};
+            dm_ds.image_filenames = {dm_frame.string()};
+            dm_ds.mask_filenames = {dm_user_mask.string()};
+            dm_ds.widths = {24};
+            dm_ds.heights = {24};
+            dm_ds.c2w = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5};
+            dm_ds.intrins = {24.0f, 24.0f, 12.0f, 12.0f};
+            dm_ds.dist_coeffs = std::vector<float>(8, 0.0f);
+            dm_ds.train_indices = {0};
+            const double pt[3] = {0.0, 0.0, 0.0};
+            const uint8_t pt_in = 1;
+
+            for (bool flip : {false, true}) {
+                const auto reg_masks = write_region_masks(
+                    dm_ds, pt, 1, &pt_in, (dir / (flip ? "dm-reg-flip" : "dm-reg")).string(),
+                    flip, nullptr, nullptr, {}, true);
+                DataManagerConfig dm_cfg;
+                dm_cfg.cache_mode = CacheMode::CPU;
+                dm_cfg.load_masks = true;
+                dm_cfg.segment_and_ignore_masks = true;
+                dm_cfg.segment_masks = true;
+                dm_cfg.segment_rgb = true;
+                dm_cfg.flip_mask = flip;
+                dm_cfg.load_depths = dm_cfg.load_normals = false;
+                std::vector<float> viewmat(16, 0.0f);
+                viewmat[0] = viewmat[5] = viewmat[10] = viewmat[15] = 1.0f;
+                DataManager dm(dm_cfg, {0}, {0}, dm_ds.image_filenames, reg_masks, {}, {}, {24}, {24}, {}, {},
+                               viewmat, dm_ds.intrins, dm_ds.dist_coeffs, {}, {}, {}, {}, {}, {}, {}, {0}, {});
+                DecodedBatch batch;
+                dm.fetch_one(0, batch);
+                bool dm_ok = batch.mask_width == 6 && batch.mask_height == 6 && batch.mask_buffer.size() == 36;
+                for (int y = 0; y < 6 && dm_ok; y++)
+                    for (int x = 0; x < 6; x++) {
+                        const uint8_t want = (x >= 2 && x <= 3) ? (uint8_t)3
+                                           : ((x >= 4) != flip ? (uint8_t)1 : (uint8_t)0);
+                        dm_ok &= batch.mask_buffer[(size_t)y * 6 + x] == want;
+                    }
+                check(dm_ok, std::string("region masks: DataManager decodes segment_and_ignore skybox masks (flip=") +
+                                 (flip ? "true)" : "false)"));
+            }
+        }
+
         // ---- kept region masks: the same inputs are a copy, any other input is computed ----
         {
             const fs::path cache = dir / "cache";
@@ -718,10 +843,10 @@ int main(int argc, char** argv) {
             // One call with the fixture's inputs unless told otherwise; true when it reused a kept set.
             auto masks = [&](std::vector<std::string>* out, RegionMaskStats* share, const ParsedDataset& ds, const double* points,
                              const uint8_t* labels, bool flip, const Region* region, const Sim3& frame,
-                             const std::string& root) {
+                             const std::string& root, bool seg_ign = false) {
                 bool reused = false;
                 auto files = cached_region_masks(ds, points, n, labels, (dir / ("kept-" + std::to_string(calls++))).string(),
-                                                 flip, root, share, region, frame, &reused);
+                                                 flip, root, share, region, frame, &reused, seg_ign);
                 if (out) *out = std::move(files);
                 return reused;
             };
@@ -803,6 +928,17 @@ int main(int argc, char** argv) {
             check(!mask_reused && !hole_reused && bytes_of(with_mask)[5] == bytes_of(first)[5] &&
                       bytes_of(with_hole)[5] != bytes_of(first)[5],
                   "kept region masks: an existing mask counts by its content");
+
+            // segment_and_ignore uses a distinct cache key from binary mask mode.
+            std::fill(pixels.begin(), pixels.end(), (uint8_t)128);
+            stbi_write_png(user_mask.string().c_str(), 8, 8, 1, pixels.data(), 8);
+            std::vector<std::string> seg_bin, seg_tri;
+            const bool bin_reused = masks(&seg_bin, nullptr, masked, xyz, inside.data(), false, &box, {}, cache.string(), false);
+            const bool tri_reused = masks(&seg_tri, nullptr, masked, xyz, inside.data(), false, &box, {}, cache.string(), true);
+            const bool tri_again = masks(nullptr, nullptr, masked, xyz, inside.data(), false, &box, {}, cache.string(), true);
+            check(!bin_reused && !tri_reused && tri_again && bytes_of(seg_bin)[5] == bytes_of(first)[5] &&
+                      bytes_of(seg_tri)[5] != bytes_of(seg_bin)[5],
+                  "kept region masks: segment_and_ignore produces and reuses its own cache set");
 
             // The last few sets stay; the one just used is among them.
             for (int k = 1; k <= 12; k++) {
