@@ -1,0 +1,19 @@
+src/app/gui/DatasetJob.cpp
+  s_6acaefc8e34f88::t_203f8b5e5504e2 16,74-106,111-128,139-154,405-481,484-492,504,518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "59d776476f1abe40087da192544572132c0df6fa",
+  "prompts": {},
+  "sessions": {
+    "s_6acaefc8e34f88": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27517-9e19-7653-8624-d9a43299470f",
+        "model": "gpt-6.1-terra"
+      },
+      "human_author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
