@@ -1,0 +1,16 @@
+src/sfm/map/SensorPriors.h
+  h_af746f1f05a814 69,400-415,472-489,659,833
+src/sfm/tests/sfm_sensor_prior_test.cpp
+  h_af746f1f05a814 228-257,916-932
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "59d7242c90cc4cf92c3a15fb2fdf96d17f8a650e",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
