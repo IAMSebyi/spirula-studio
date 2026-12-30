@@ -1,0 +1,18 @@
+src/sfm/map/GlobalPositionGpu.cpp
+  h_af746f1f05a814 30-31,33-56,64-65,70-72,78,85-88,92-95,124,170-173,268-274,347-350,367
+src/sfm/shaders/position/global_position.slang
+  h_af746f1f05a814 71-75,120,129,150,154,157,174,183,194,225,228,236
+src/sfm/tests/sfm_global_position_gpu_test.cpp
+  h_af746f1f05a814 195-264,354-355
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23eb4906acb0894ff4ab7e57e3878699e3099bcb",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
