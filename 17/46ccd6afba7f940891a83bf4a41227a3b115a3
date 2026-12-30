@@ -1,0 +1,16 @@
+src/sfm/map/GlobalTracks.h
+  h_af746f1f05a814 66,99,114-118,122-189,191-193,199,201-203,211-214,216,234-238,243-244,249-265,267-270,273-275,290-292,296-297
+src/sfm/tests/sfm_global_tracks_test.cpp
+  h_af746f1f05a814 46,48-51,53,89-171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1746ccd6afba7f940891a83bf4a41227a3b115a3",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
