@@ -1,0 +1,22 @@
+src/sfm/geometry/TwoView.h
+  h_af746f1f05a814 108-112
+src/sfm/map/GlobalReconstruction.h
+  h_af746f1f05a814 121-129
+src/sfm/map/RelativeViewGraph.h
+  h_af746f1f05a814 44-45,131,180-182,228-229
+src/sfm/tests/sfm_essential_test.cpp
+  h_af746f1f05a814 112-153
+src/sfm/tests/sfm_relative_view_graph_test.cpp
+  h_af746f1f05a814 243-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "01e73769c99d163df5e407f6d822f97497465087",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
