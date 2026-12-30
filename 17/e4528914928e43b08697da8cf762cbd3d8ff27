@@ -1,0 +1,20 @@
+src/sfm/core/PriorSource.h
+  h_af746f1f05a814 149-155,271-273
+src/sfm/map/SensorPriors.h
+  h_af746f1f05a814 69-70,401,403,414-417,475,484,662,683
+src/sfm/map/TrackPriors.h
+  h_af746f1f05a814 718-720
+src/sfm/tests/sfm_sensor_prior_test.cpp
+  h_af746f1f05a814 25,229-231,235,238-239,247,249-250,252-257,263,267-352,1012,1018,1026
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "17e4528914928e43b08697da8cf762cbd3d8ff27",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
