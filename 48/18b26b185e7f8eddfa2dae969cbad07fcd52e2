@@ -1,0 +1,26 @@
+src/app/TrainerCore.cpp
+  h_af746f1f05a814 30,1540-1555
+src/config/TrainConfig.h
+  h_af746f1f05a814 224-226,489
+src/data/StereoSeeds.cpp
+  h_af746f1f05a814 1-788
+src/data/StereoSeeds.h
+  h_af746f1f05a814 1-36
+src/data/tests/stereo_seeds_test.cpp
+  h_af746f1f05a814 1-172
+src/i18n/catalog/Log.h
+  h_af746f1f05a814 2048-2075
+src/i18n/catalog/TrainFields.h
+  h_af746f1f05a814 3209-3298
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4818b26b185e7f8eddfa2dae969cbad07fcd52e2",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
