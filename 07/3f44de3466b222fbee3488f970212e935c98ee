@@ -1,0 +1,20 @@
+src/sfm/map/RelativeViewGraph.h
+  h_af746f1f05a814 193-194,205-210,212-214,231-233,236-241
+src/sfm/map/ViewGraphCalibration.h
+  h_af746f1f05a814 65-69,142,246,292-293,304,316-319,332,341-346
+src/sfm/tests/sfm_relative_view_graph_test.cpp
+  h_af746f1f05a814 2,81-89,232-252
+src/sfm/tests/sfm_view_graph_calibration_test.cpp
+  h_af746f1f05a814 1,4,6,83-153,161-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "073f44de3466b222fbee3488f970212e935c98ee",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
