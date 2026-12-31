@@ -1,0 +1,18 @@
+docs/notes/global-sfm.md
+  h_af746f1f05a814 14-20,59-62
+src/sfm/geometry/TwoView.h
+  h_af746f1f05a814 110
+src/sfm/tests/sfm_essential_test.cpp
+  h_af746f1f05a814 112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "79fec6e33e2ff5bafe342d94d77a52f1f870d753",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
