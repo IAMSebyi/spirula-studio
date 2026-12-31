@@ -1,0 +1,20 @@
+src/app/TrainerCore.cpp
+  h_af746f1f05a814 1548-1549
+src/data/StereoSeeds.cpp
+  h_af746f1f05a814 12,17,23,76,82,95,100,107-108,177-196,199,202,205-206,209-223,225-227,229,231-251,255-256,261-287,293-294,307,331-332,373-375,588-589,657,678,687,690,693,696-698,705-728,730-779,781-860,863-866,870
+src/data/StereoSeeds.h
+  h_af746f1f05a814 20-21
+src/data/tests/stereo_seeds_test.cpp
+  h_af746f1f05a814 14,43-45,56-58,62,65-88,149-160,210-320
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4bc8915945ceee4b8929beeffa4df67f54c07c03",
+  "prompts": {},
+  "humans": {
+    "h_af746f1f05a814": {
+      "author": "Iorga Sebastian George <sebyiorga95@yahoo.com>"
+    }
+  }
+}
