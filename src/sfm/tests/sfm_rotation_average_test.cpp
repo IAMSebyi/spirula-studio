@@ -319,6 +319,92 @@ static int testRotationAverage(int, char**) {
         }
         check(threw, "invalid zero-length gravity prior throws");
     }
+
+    // Weak cycle-free bridge filtering (iterative Tarjan bridges).
+    {
+        MatchesDatabase bdb;
+        bdb.images.resize(6);
+        std::vector<RelativeViewEdge> bedges;
+        auto addB = [&](uint32_t a, uint32_t b, const Mat3& R, uint32_t inliers) {
+            TwoViewMatches p;
+            p.image1 = a;
+            p.image2 = b;
+            bdb.pairs.push_back(p);
+            RelativeViewEdge e;
+            e.status = RelativeViewStatus::Accepted;
+            e.inliers = inliers;
+            e.pose.R = R;
+            bedges.push_back(e);
+        };
+        // Two 3-view clusters joined by a weak wrong bridge (20 vs 150 inliers).
+        addB(0, 1, mat3Identity(), 150);
+        addB(1, 2, mat3Identity(), 150);
+        addB(0, 2, mat3Identity(), 150);
+        addB(3, 4, mat3Identity(), 150);
+        addB(4, 5, mat3Identity(), 150);
+        addB(3, 5, mat3Identity(), 150);
+        const size_t bridge_idx = bedges.size();
+        addB(2, 3, angleAxisToRotation({0.8, 0.0, 0.0}), 20);
+
+        // Disabled by default (opt-in keeps existing behavior).
+        const auto kept = averageViewRotations(bdb, bedges);
+        check(kept.accepted[bridge_idx] && kept.bridges_removed == 0 && kept.component[3] == 0,
+              "weak bridge kept when filter disabled");
+
+        // Enabled: splits into two clean components.
+        RotationAverageOptions bopt;
+        bopt.weak_bridge_inlier_ratio = 0.25;
+        bopt.weak_bridge_min_component_size = 2;
+        const auto split = averageViewRotations(bdb, bedges, bopt);
+        check(!split.accepted[bridge_idx] && split.bridges_removed == 1 &&
+                  split.component[0] == 0 && split.component[3] == 3,
+              "weak bridge splits two dense clusters");
+
+        // Preferred (sequence/IMU) bridge is never dropped.
+        std::vector<uint8_t> pref(bedges.size(), 0);
+        pref[bridge_idx] = 1;
+        bopt.preferred = &pref;
+        const auto kept_pref = averageViewRotations(bdb, bedges, bopt);
+        check(kept_pref.accepted[bridge_idx] && kept_pref.bridges_removed == 0,
+              "preferred bridge preserved");
+        bopt.preferred = nullptr;
+
+        // Asymmetric clusters (150 vs 40) keep a 30-inlier real bridge (30 >= 0.25 * 40).
+        bedges[3].inliers = bedges[4].inliers = bedges[5].inliers = 40;
+        bedges[bridge_idx].inliers = 30;
+        const auto asym = averageViewRotations(bdb, bedges, bopt);
+        check(asym.accepted[bridge_idx] && asym.bridges_removed == 0,
+              "asymmetric cluster bridge preserved via min local median");
+
+        // Parallel bridge between the same two images is not a cut edge.
+        bedges[3].inliers = bedges[4].inliers = bedges[5].inliers = 150;
+        bedges[bridge_idx].inliers = 20;
+        addB(2, 3, bedges[bridge_idx].pose.R, 20);
+        const auto parallel = averageViewRotations(bdb, bedges, bopt);
+        check(parallel.bridges_removed == 0 && parallel.accepted[bridge_idx] &&
+                  parallel.accepted.back(),
+              "parallel edge between same pair is not treated as a bridge");
+
+        // Weak leaf edge (side size 1 < min_component_size 2) is preserved.
+        bedges.pop_back();
+        bdb.pairs.pop_back();
+        bdb.images.resize(7);
+        addB(0, 6, mat3Identity(), 5);
+        const auto leaf = averageViewRotations(bdb, bedges, bopt);
+        check(!leaf.accepted[bridge_idx] && leaf.accepted.back() && leaf.bridges_removed == 1,
+              "weak leaf edge below min_component_size preserved");
+
+        // Invalid threshold throws.
+        RotationAverageOptions bad_opt;
+        bad_opt.weak_bridge_inlier_ratio = 1.0;
+        bool bad_threw = false;
+        try {
+            averageViewRotations(bdb, bedges, bad_opt);
+        } catch (const std::invalid_argument&) {
+            bad_threw = true;
+        }
+        check(bad_threw, "invalid weak_bridge_inlier_ratio throws");
+    }
     return failures ? 1 : 0;
 }
 

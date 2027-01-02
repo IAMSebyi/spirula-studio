@@ -70,7 +70,11 @@ of GLOMAP. Its current limits matter when choosing a test capture:
   gating, and fixed-rig projection); pre-mapping IMU gravity from
   `TelemetryPriors` is not wired yet.
 - Wrong bridges without cycles cannot be detected by rotation cycle checks;
-  repeated structure and long, weakly connected sequences need real-data tests.
+  `RotationAverageOptions::weak_bridge_inlier_ratio` adds an opt-in iterative
+  Tarjan bridge check that drops non-preferred cut edges weaker than a fraction
+  of both endpoints' local median inlier count (default `0`, disabled until
+  validated on real captures). Repeated structure and long, weakly connected
+  sequences still need real-data tests.
 - A track with distant conflicts is split by a quality-ranked forest that keeps
   one feature per image. The union-find state is compacted to matched features;
   temporary endpoints and links still scale with all verified inliers.

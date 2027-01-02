@@ -45,6 +45,9 @@ struct RotationAverageOptions {
     double gravity_max_error_radians = 0.17453292519943295;
     // Median tree-vote spread limit per component (0 disables fail-closed gate).
     double gravity_max_spread_radians = 0.0;
+    // Drop non-preferred Tarjan bridges weaker than this fraction of both sides' local median (0 disables).
+    double weak_bridge_inlier_ratio = 0.0;
+    size_t weak_bridge_min_component_size = 2;
     const std::vector<RotationGravityPrior>* gravity = nullptr;
     // Per pair, non-zero for neighbours along a walk somebody vouched for (a
     // sequence, a camera track): the first tree is laid through those, so a
@@ -61,6 +64,7 @@ struct RotationAverageResult {
     std::vector<uint8_t> accepted;
     std::vector<uint8_t> gravity_accepted;
     size_t gravity_components = 0;
+    size_t bridges_removed = 0;
     bool converged = false;
 };
 
@@ -145,6 +149,92 @@ inline bool gravityConsensus(const std::vector<Vec3>& votes, double max_error_ra
     return inliers >= 3;
 }
 
+// Iterative Tarjan bridge check: drops non-preferred cut edges much weaker than both endpoints.
+inline size_t rejectWeakBridges(uint32_t n, const MatchesDatabase& db,
+                                const std::vector<RelativeViewEdge>& views,
+                                const std::vector<uint8_t>* preferred,
+                                double min_ratio, size_t min_side_size,
+                                std::vector<uint8_t>& accepted) {
+    if (!(min_ratio > 0.0)) return 0;
+    struct Adj { uint32_t other; size_t edge; };
+    std::vector<std::vector<Adj>> adj(n);
+    for (size_t e = 0; e < views.size(); e++) {
+        if (!accepted[e]) continue;
+        const auto& p = db.pairs[e];
+        adj[p.image1].push_back({p.image2, e});
+        adj[p.image2].push_back({p.image1, e});
+    }
+    std::vector<uint32_t> vals;
+    auto otherMedian = [&](uint32_t node, size_t skip_edge, uint32_t& out_med) {
+        vals.clear();
+        for (const Adj& a : adj[node])
+            if (a.edge != skip_edge) vals.push_back(views[a.edge].inliers);
+        if (vals.empty()) return false;
+        const size_t mid = vals.size() / 2;
+        std::nth_element(vals.begin(), vals.begin() + (ptrdiff_t)mid, vals.end());
+        out_med = vals[mid];
+        return true;
+    };
+    std::vector<uint32_t> disc(n, 0), low(n, 0), sub(n, 0);
+    std::vector<uint32_t> comp_nodes;
+    struct Frame { uint32_t u; size_t parent_edge; size_t next; bool has_parent; };
+    std::vector<Frame> stack;
+    struct Bridge { uint32_t u, v, sub_v; size_t edge; };
+    std::vector<Bridge> bridges;
+    uint32_t timer = 0;
+    size_t removed = 0;
+
+    for (uint32_t start = 0; start < n; start++) {
+        if (disc[start] || adj[start].empty()) continue;
+        comp_nodes.clear();
+        bridges.clear();
+        disc[start] = low[start] = ++timer;
+        sub[start] = 1;
+        comp_nodes.push_back(start);
+        stack.push_back({start, 0, 0, false});
+        while (!stack.empty()) {
+            Frame& f = stack.back();
+            if (f.next < adj[f.u].size()) {
+                const Adj edge = adj[f.u][f.next++];
+                if (f.has_parent && edge.edge == f.parent_edge) continue;
+                if (!disc[edge.other]) {
+                    disc[edge.other] = low[edge.other] = ++timer;
+                    sub[edge.other] = 1;
+                    comp_nodes.push_back(edge.other);
+                    stack.push_back({edge.other, edge.edge, 0, true});
+                } else {
+                    low[f.u] = std::min(low[f.u], disc[edge.other]);
+                }
+            } else {
+                const Frame done = f;
+                stack.pop_back();
+                if (!stack.empty()) {
+                    Frame& parent = stack.back();
+                    sub[parent.u] += sub[done.u];
+                    low[parent.u] = std::min(low[parent.u], low[done.u]);
+                    if (low[done.u] > disc[parent.u])
+                        bridges.push_back({parent.u, done.u, sub[done.u], done.parent_edge});
+                }
+            }
+        }
+        const uint32_t comp_size = (uint32_t)comp_nodes.size();
+        for (const Bridge& b : bridges) {
+            if (preferred && b.edge < preferred->size() && (*preferred)[b.edge]) continue;
+            const uint32_t side_a = b.sub_v;
+            const uint32_t side_b = comp_size - b.sub_v;
+            if (side_a < min_side_size || side_b < min_side_size) continue;
+            uint32_t med_u = 0, med_v = 0;
+            if (!otherMedian(b.u, b.edge, med_u) || !otherMedian(b.v, b.edge, med_v)) continue;
+            const double ref = (double)std::min(med_u, med_v);
+            if (ref > 0.0 && (double)views[b.edge].inliers < min_ratio * ref) {
+                accepted[b.edge] = 0;
+                removed++;
+            }
+        }
+    }
+    return removed;
+}
+
 }  // namespace rotation_average_detail
 
 struct FixedRigFrames {
@@ -193,6 +283,8 @@ inline RotationAverageResult averageViewRotations(const MatchesDatabase& db,
         !(opt.ridge_regularization >= 0) || !(opt.max_error_radians > 0) ||
         !(opt.cg_tolerance > 0) || !(opt.gravity_weight >= 0) ||
         !(opt.gravity_max_error_radians > 0) || !(opt.gravity_max_spread_radians >= 0) ||
+        !(opt.weak_bridge_inlier_ratio >= 0 && opt.weak_bridge_inlier_ratio < 1) ||
+        opt.weak_bridge_min_component_size < 1 ||
         !rotation_average_detail::finiteVec3(opt.world_up) || !(opt.world_up.norm() > 1e-12) ||
         !std::isfinite(opt.l1_admm_rho) ||
         !std::isfinite(opt.l1_admm_alpha) || !std::isfinite(opt.l1_admm_absolute_tolerance) ||
@@ -201,7 +293,8 @@ inline RotationAverageResult averageViewRotations(const MatchesDatabase& db,
         !std::isfinite(opt.ridge_regularization) ||
         !std::isfinite(opt.max_error_radians) || !std::isfinite(opt.cg_tolerance) ||
         !std::isfinite(opt.gravity_weight) || !std::isfinite(opt.gravity_max_error_radians) ||
-        !std::isfinite(opt.gravity_max_spread_radians))
+        !std::isfinite(opt.gravity_max_spread_radians) ||
+        !std::isfinite(opt.weak_bridge_inlier_ratio))
         throw std::invalid_argument("rotation averaging: invalid inputs");
     const uint32_t n = (uint32_t)db.images.size();
     const Vec3 up_w = opt.world_up.normalized();
@@ -234,8 +327,12 @@ inline RotationAverageResult averageViewRotations(const MatchesDatabase& db,
             if (!std::isfinite(v))
                 throw std::invalid_argument("rotation averaging: non-finite rotation");
         out.accepted[i] = 1;
-        order.push_back(i);
     }
+    out.bridges_removed = rotation_average_detail::rejectWeakBridges(
+        n, db, views, opt.preferred, opt.weak_bridge_inlier_ratio,
+        opt.weak_bridge_min_component_size, out.accepted);
+    for (size_t i = 0; i < views.size(); i++)
+        if (out.accepted[i]) order.push_back(i);
     struct Adjacent { uint32_t other; size_t edge; };
     std::vector<std::vector<Adjacent>> adjacency(n);
     for (size_t e : order) {
@@ -695,6 +792,9 @@ inline RotationAverageResult averageViewRotations(const MatchesDatabase& db,
         }
     }
     if (removed) {
+        out.bridges_removed += rotation_average_detail::rejectWeakBridges(
+            n, db, views, opt.preferred, opt.weak_bridge_inlier_ratio,
+            opt.weak_bridge_min_component_size, out.accepted);
         const auto second = solve();
         out.converged = second.first;
         out.gravity_accepted = second.second;
