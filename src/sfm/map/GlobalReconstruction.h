@@ -16,6 +16,7 @@
 #include "sfm/map/GlobalPaths.h"
 #include "sfm/map/GlobalPosition.h"
 #include "sfm/map/GlobalTracks.h"
+#include "sfm/map/RigRotationEstimate.h"
 #include "sfm/map/RotationAverage.h"
 #include "sfm/map/ViewGraphCalibration.h"
 
@@ -28,6 +29,8 @@ struct GlobalReconstructionOptions {
     FocalGraphOptions focal;
     std::set<uint32_t> fixed_focals;
     const RigTable* rigs = nullptr;
+    bool estimate_rig_rotations = false;
+    RigRotationOptions rig_rotation;
     const PriorSource* rotation_priors = nullptr;
     PriorSource* position_priors = nullptr;
     bool yield_to_paths = true;   // see GlobalReconstructionStats::path_contradicted
@@ -47,7 +50,8 @@ struct GlobalReconstructionOptions {
 
 struct GlobalReconstructionStats {
     size_t edges = 0, rotation_priors = 0, position_priors = 0, tracks = 0, conflicting = 0, models = 0,
-           calibrated_focals = 0, gravity_priors = 0, gravity_components = 0;
+           calibrated_focals = 0, gravity_priors = 0, gravity_components = 0,
+           rig_rotations_estimated = 0;
     // Stretches of a followed path the positions were started from, and how
     // many of the cameras that gave a place (sfm/map/GlobalPaths.h).
     size_t path_units = 0, path_cameras = 0, cameras = 0;
@@ -161,8 +165,19 @@ inline std::vector<Reconstruction> buildGlobalReconstructions(
                 rotation.gravity_max_spread_radians = 15.0 * M_PI / 180.0;
         }
     }
+    const RigTable* rotation_rigs = opt.rigs;
+    RigTable estimated_rigs;
+    if (opt.estimate_rig_rotations && opt.rigs && !opt.rigs->empty()) {
+        const auto rig_est = estimateRigRotationsFromPairs(db, edges, *opt.rigs, opt.rig_rotation);
+        for (const RigRotationEstimate& e : rig_est)
+            stats.rig_rotations_estimated += e.numEstimated();
+        if (stats.rig_rotations_estimated) {
+            estimated_rigs = fixRigRotationsForAveraging(*opt.rigs, rig_est);
+            rotation_rigs = &estimated_rigs;
+        }
+    }
     if (!opt.rotation_priors) {
-        rotations = averageRigViewRotations(db, edges, opt.rigs, rotation);
+        rotations = averageRigViewRotations(db, edges, rotation_rigs, rotation);
     } else {
         MatchesDatabase rotation_db;
         rotation_db.images.resize(n);
@@ -208,7 +223,7 @@ inline std::vector<Reconstruction> buildGlobalReconstructions(
                 if (rotation.preferred) along.push_back(1);
                 stats.rotation_priors++;
             }
-        rotations = averageRigViewRotations(rotation_db, rotation_edges, opt.rigs, rotation);
+        rotations = averageRigViewRotations(rotation_db, rotation_edges, rotation_rigs, rotation);
     }
     const FixedRigFrames rig_frames = fixedRigFrames(n, opt.rigs);
     stats.rotation_converged = rotations.converged;
