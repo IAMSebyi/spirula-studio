@@ -9,6 +9,7 @@
 #include "sfm/geometry/Fundamental.h"
 #include "sfm/geometry/Homography.h"
 #include "sfm/geometry/LinAlg.h"
+#include "sfm/geometry/TwoViewSearch.h"
 #include "sfm/optim/Ransac.h"
 
 namespace sfm {
@@ -60,14 +61,17 @@ struct TwoViewGeometry {
 };
 
 namespace detail {
-struct HModel {
-    Mat3 H = mat3Identity(), Hinv = mat3Identity();
-};
+// Homography inliers below which it can change nothing: it has to beat
+// max_H_inlier_ratio of a usable epipolar fit, or stand on its own.
+inline double usefulHomography(const RansacReport<Mat3>& fRep, const TwoViewOptions& opt) {
+    return fRep.num_inliers >= opt.min_num_inliers ? opt.max_H_inlier_ratio * fRep.num_inliers
+                                                   : opt.min_num_inliers;
+}
 
 // Shared tail of both paths: pick F or H by COLMAP's H-inlier-ratio rule and
 // copy the winner's inliers out.
 inline void selectTwoViewModel(TwoViewGeometry& g, const RansacReport<Mat3>& fRep,
-                               const RansacReport<HModel>& hRep, const TwoViewOptions& opt) {
+                               const RansacReport<HomographyModel>& hRep, const TwoViewOptions& opt) {
     g.F = fRep.model;
     g.H = hRep.model.H;
     if (std::max(fRep.num_inliers, hRep.num_inliers) < opt.min_num_inliers) {
@@ -99,44 +103,31 @@ inline TwoViewGeometry estimateTwoViewBearing(const std::vector<Vec3>& b1,
     int n = (int)b1.size();
     if (n < opt.min_num_inliers) return g;
 
-    auto fFit = [&](const std::vector<int>& sample) {
-        return opt.calibrated_essential ? estimateEssential5Bearing(b1, b2, sample)
-                                        : estimateEpipolar7Bearing(b1, b2, sample);
-    };
-    auto fRefit = [&](const std::vector<int>& sample, const Mat3& incumbent) {
-        if (!opt.calibrated_essential) return estimateEpipolar8Bearing(b1, b2, sample);
-        std::vector<char> mask(n, 0);
-        for (int i : sample) mask[i] = 1;
-        Pose pose = decomposeEssential(incumbent).front();
-        known_rotation_detail::refineNearRotation(b1, b2, mask, pose.R, 0,
-                                                  opt.ransac.max_error, pose, 8);
-        return std::vector<Mat3>{mul(crossMatrix(pose.t), pose.R)};
-    };
-    struct EssentialResidual {
-        const std::vector<Vec3>& b1;
-        const std::vector<Vec3>& b2;
-        mutable Mat3 Et{};
-        void prepare(const Mat3& E) const { Et = transpose(E); }
-        double operator()(const Mat3& E, int i) const { return sampsonSqBearing(E, Et, b1[i], b2[i]); }
-    };
-    EssentialResidual fRes{b1, b2};
-    RansacReport<Mat3> fRep = loransac<Mat3>(n, opt.calibrated_essential ? 5 : 7,
-                                           fFit, fRefit, fRes, opt.ransac);
-
-    RansacReport<detail::HModel> hRep;
-    if (opt.estimate_homography) {
-        auto hFit = [&](const std::vector<int>& s) {
-            std::vector<detail::HModel> out;
-            for (const Mat3& H : estimateHomographyBearing(b1, b2, s))
-                out.push_back({H, inverse3(H)});
-            return out;
+    const two_view_detail::Correspondences<Vec3> points(b1, b2);
+    RansacReport<Mat3> fRep;
+    if (opt.calibrated_essential) {
+        auto fit = [&](const std::vector<int>& sample) {
+            return estimateEssential5Bearing(b1, b2, sample);
         };
-        auto hRes = [&](const detail::HModel& m, int i) {
-            return angularTransferSq(m.H, m.Hinv, b1[i], b2[i],
-                                     opt.ransac.max_error * opt.ransac.max_error);
+        auto refit = [&](const std::vector<int>& sample, const Mat3& incumbent) {
+            std::vector<char> mask(n, 0);
+            for (int i : sample) mask[i] = 1;
+            Pose pose = decomposeEssential(incumbent).front();
+            known_rotation_detail::refineNearRotation(b1, b2, mask, pose.R, 0,
+                                                      opt.ransac.max_error, pose, 8);
+            return std::vector<Mat3>{mul(crossMatrix(pose.t), pose.R)};
         };
-        hRep = loransac<detail::HModel>(n, 4, hFit, hFit, hRes, opt.ransac);
+        RansacOptions ro = opt.ransac;
+        ro.min_useful_inliers =
+            two_view_detail::slackened(opt.min_num_inliers, two_view_detail::kEpipolarSlack);
+        fRep = loransac<Mat3>(n, 5, fit, refit, two_view_detail::EpipolarResidual<Vec3>{points}, ro);
+    } else {
+        fRep = ransacEpipolar(points, opt.min_num_inliers, opt.ransac);
     }
+
+    RansacReport<HomographyModel> hRep;
+    if (opt.estimate_homography)
+        hRep = ransacHomography(points, detail::usefulHomography(fRep, opt), opt.ransac);
 
     detail::selectTwoViewModel(g, fRep, hRep, opt);
     if (g.config == TwoViewConfig::Degenerate || g.config == TwoViewConfig::Undefined) return g;
@@ -159,32 +150,11 @@ inline TwoViewGeometry estimateTwoView(const std::vector<Vec2>& p1, const std::v
     int n = (int)p1.size();
     if (n < opt.min_num_inliers) return g;
 
-    // --- Fundamental ---
-    struct FundamentalResidual {
-        const std::vector<Vec2>& p1;
-        const std::vector<Vec2>& p2;
-        mutable Mat3 Ft{};
-        void prepare(const Mat3& F) const { Ft = transpose(F); }
-        double operator()(const Mat3& F, int i) const { return sampsonSq(F, Ft, p1[i], p2[i]); }
-    };
-    FundamentalResidual fRes{p1, p2};
-    auto fFit = [&](const std::vector<int>& s) { return estimateFundamental7(p1, p2, s); };
-    auto fRefit = [&](const std::vector<int>& s) { return estimateFundamental8(p1, p2, s); };
-    RansacReport<Mat3> fRep = loransac<Mat3>(n, 7, fFit, fRefit, fRes, opt.ransac);
-
-    // --- Homography ---
-    RansacReport<detail::HModel> hRep;
-    if (opt.estimate_homography) {
-        auto hFit = [&](const std::vector<int>& s) {
-            std::vector<detail::HModel> out;
-            for (const Mat3& H : estimateHomography(p1, p2, s)) out.push_back({H, inverse3(H)});
-            return out;
-        };
-        auto hRes = [&](const detail::HModel& m, int i) {
-            return symmetricTransferSq(m.H, m.Hinv, p1[i], p2[i]);
-        };
-        hRep = loransac<detail::HModel>(n, 4, hFit, hFit, hRes, opt.ransac);
-    }
+    const two_view_detail::Correspondences<Vec2> points(p1, p2);
+    const RansacReport<Mat3> fRep = ransacEpipolar(points, opt.min_num_inliers, opt.ransac);
+    RansacReport<HomographyModel> hRep;
+    if (opt.estimate_homography)
+        hRep = ransacHomography(points, detail::usefulHomography(fRep, opt), opt.ransac);
 
     detail::selectTwoViewModel(g, fRep, hRep, opt);
     if (g.config == TwoViewConfig::Degenerate || g.config == TwoViewConfig::Undefined) return g;

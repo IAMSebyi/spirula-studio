@@ -144,16 +144,8 @@ inline FocalScore focalInliers(const std::vector<FeatureSet>& feats,
             ro.max_error = tvopt.ransac.max_error *
                            (0.5 * (feats[i].pixelScale() + feats[j].pixelScale())) / focal;
             ro.max_num_trials = std::min(ro.max_num_trials, 2000);
-            auto fit = [&](const std::vector<int>& s2) {
-                return estimateEpipolar7Bearing(b1, b2, s2);
-            };
-            auto refit = [&](const std::vector<int>& s2) {
-                return estimateEpipolar8Bearing(b1, b2, s2);
-            };
-            auto res = [&](const Mat3& E, int k) {
-                return sampsonSqBearing(E, b1[k], b2[k]);
-            };
-            RansacReport<Mat3> rep = loransac<Mat3>(n, 7, fit, refit, res, ro);
+            const RansacReport<Mat3> rep =
+                ransacEpipolar(two_view_detail::Correspondences<Vec3>(b1, b2), tvopt.min_num_inliers, ro);
             if (rep.num_inliers < tvopt.min_num_inliers) continue;
             int w = 0;
             for (int k = 0; k < n; k++)
@@ -425,13 +417,10 @@ inline FocalVoteReport focalFromEpipolar(const std::vector<FeatureSet>& feats,
             ro.max_error = tvopt.ransac.max_error *
                            0.5 * (feats[i].pixelScale() + feats[j].pixelScale());
             ro.max_num_trials = std::min(ro.max_num_trials, 2000);
-            auto fit = [&](const std::vector<int>& s2) { return estimateFundamental7(x1, x2, s2); };
-            auto refit = [&](const std::vector<int>& s2) {
-                return estimateFundamental8(x1, x2, s2);
-            };
-            auto res = [&](const Mat3& F, int k) { return sampsonSq(F, x1[k], x2[k]); };
-            RansacReport<Mat3> r = loransac<Mat3>(n, 7, fit, refit, res, ro);
-            if (r.num_inliers < std::max(30, tvopt.min_num_inliers)) continue;
+            const int useful = std::max(30, tvopt.min_num_inliers);
+            const RansacReport<Mat3> r =
+                ransacEpipolar(two_view_detail::Correspondences<Vec2>(x1, x2), useful, ro);
+            if (r.num_inliers < useful) continue;
             const double v = focalVote(r.model, cam.focal(), cam.cx, cam.cy, fo);
             if (v >= 0) local.push_back(v);
         }

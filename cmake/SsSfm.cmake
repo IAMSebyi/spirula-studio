@@ -189,6 +189,25 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID 
     set_property(SOURCE ${SS_SFM_SRC}/ba/CpuDenseAvx.cpp APPEND PROPERTY
         COMPILE_OPTIONS /arch:AVX /fp:precise)
 endif()
+
+# Only the AVX2 kernel file may use AVX2; the CPU is asked before it runs. An
+# empty table stands in where neither branch applies. Both sets round alike.
+set(_two_view_avx2 ${SS_SFM_SRC}/geometry/TwoViewKernelsAvx2.cpp)
+if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    set_property(SOURCE ${_two_view_avx2} APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2 /fp:precise)
+elseif(NOT MSVC)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-mavx2")
+    check_cxx_source_compiles("
+        #include <immintrin.h>
+        int main() { return _mm256_movemask_pd(_mm256_setzero_pd()); }" SS_CXX_BUILDS_AVX2)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(SS_CXX_BUILDS_AVX2)
+        set_property(SOURCE ${_two_view_avx2} APPEND PROPERTY COMPILE_OPTIONS -mavx2)
+    endif()
+    set_property(SOURCE ${_two_view_avx2} ${SS_SFM_SRC}/geometry/TwoViewKernels.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 set_property(TARGET ss_sfm PROPERTY CXX_STANDARD 17)
 
 # Most of the pipeline is still header-only (the split into translation units is

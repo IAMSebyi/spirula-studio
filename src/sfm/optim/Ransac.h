@@ -21,6 +21,9 @@ struct RansacOptions {
     double min_inlier_ratio = 0.0;   // give up early if clearly below this
     unsigned seed = 0;
     int lo_iters = 10;               // local-optimization refit rounds
+    // A model with fewer inliers than this is never returned, and trials stop
+    // once one that good would have been found.
+    int min_useful_inliers = 0;
     // > 1: trials are scored ahead on so many of the CPU pool's threads, for
     // the answer one thread gives. Not from inside a pool task, nor with a
     // minimal solver or a residual that keeps state.
@@ -48,6 +51,25 @@ struct HasPrepare : std::false_type {};
 template <class Res, class Model>
 struct HasPrepare<Res, Model, std::void_t<decltype(std::declval<const Res&>().prepare(
     std::declval<const Model&>()))>> : std::true_type {};
+
+// A fit with a `kBatch` solves that many samples in one call, each to at most
+// `kModels` models: fit(samples, models, counts). Trials keep their order.
+template <class Fit, class = void>
+struct FitBatch {
+    static constexpr int kBatch = 1, kModels = 0;
+};
+template <class Fit>
+struct FitBatch<Fit, std::void_t<decltype(Fit::kBatch)>> {
+    static constexpr int kBatch = Fit::kBatch, kModels = Fit::kModels;
+};
+
+// A residual with a `screen` counts a model's inliers fast, or returns -1 when
+// it cannot reach `need`. scoreModel still judges whatever passes.
+template <class Res, class Model, class = void>
+struct HasScreen : std::false_type {};
+template <class Res, class Model>
+struct HasScreen<Res, Model, std::void_t<decltype(std::declval<const Res&>().screen(
+    std::declval<const Model&>(), 0.0, 0, std::declval<double&>()))>> : std::true_type {};
 
 // A tied inlier count can win on MSAC; only strictly worse counts may bail.
 // The mask is valid only when scoring completes.
@@ -92,7 +114,8 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
     if (opt.check_interrupt) opt.check_interrupt();
     RansacReport<Model> best;
     best.score = 1e300;
-    if (n < min_samples) return best;
+    const int useful = opt.min_useful_inliers;
+    if (n < min_samples || n < useful) return best;
 
     const double thr2 = opt.max_error * opt.max_error;
     std::mt19937 rng(opt.seed);
@@ -101,8 +124,15 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
     std::vector<char> inl;
     auto consider = [&](const Model& m) {
         int cnt = 0;
-        double sc = scoreModel(m, n, thr2, res, inl, cnt, best.num_inliers);
-        if (cnt < 0) return;  // bailed: cannot reach the incumbent's inlier count
+        const int need = std::max(best.num_inliers, useful);
+        if constexpr (HasScreen<Res, Model>::value) {
+            double sum = 0;
+            cnt = res.screen(m, thr2, need, sum);
+            // Its sum rounds differently, so it settles only a clearly worse tie.
+            if (cnt < 0 || (cnt == best.num_inliers && sum > best.score * (1 + 1e-9))) return;
+        }
+        double sc = scoreModel(m, n, thr2, res, inl, cnt, need);
+        if (cnt < need) return;  // bailed: cannot reach the incumbent's inlier count
         if (cnt > best.num_inliers || (cnt == best.num_inliers && sc < best.score)) {
             best.model = m;
             best.inlier_mask.swap(inl);
@@ -129,8 +159,9 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
     std::vector<std::vector<Scored>> ahead;
     std::vector<std::vector<int>> samples;
     int ahead_from = 0;
-    const bool pooled = opt.workers > 1 && !HasPrepare<Res, Model>::value;
-    auto scoreAhead = [&](int from, int max_trials) {
+    constexpr int kSolved = FitBatch<Fit>::kBatch, kModels = FitBatch<Fit>::kModels;
+    const bool pooled = opt.workers > 1 && kSolved == 1 && !HasPrepare<Res, Model>::value;
+    [[maybe_unused]] auto scoreAhead = [&](int from, int max_trials) {
         constexpr int kBatch = 64, kRun = 5;
         const int wanted = from < opt.min_num_trials ? opt.min_num_trials - from : kBatch;
         const int batch = std::min(wanted, max_trials - from);
@@ -138,19 +169,20 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
         for (std::vector<int>& s : samples) drawSample(s);
         ahead.assign(batch, {});
         ahead_from = from;
-        bacpu::Pool::get().run((batch + kRun - 1) / kRun, opt.workers, [&](int task, int) {
-            std::vector<char> mask;
-            // What an earlier trial of this run reached, the incumbent will have by then.
-            int need = best.num_inliers;
-            for (int k = task * kRun; k < std::min(batch, (task + 1) * kRun); k++)
-                for (const Model& m : fit(samples[k])) {
-                    int count = 0;
-                    const double score = scoreModel(m, n, thr2, res, mask, count, need);
-                    if (count < 0) continue;
-                    need = std::max(need, count);
-                    ahead[k].push_back({m, count, score});
-                }
-        });
+        if constexpr (FitBatch<Fit>::kBatch == 1)
+            bacpu::Pool::get().run((batch + kRun - 1) / kRun, opt.workers, [&](int task, int) {
+                std::vector<char> mask;
+                // What an earlier trial of this run reached, the incumbent will have by then.
+                int need = best.num_inliers;
+                for (int k = task * kRun; k < std::min(batch, (task + 1) * kRun); k++)
+                    for (const Model& m : fit(samples[k])) {
+                        int count = 0;
+                        const double score = scoreModel(m, n, thr2, res, mask, count, need);
+                        if (count < 0) continue;
+                        need = std::max(need, count);
+                        ahead[k].push_back({m, count, score});
+                    }
+            });
     };
 
     std::vector<int> lo_idx;
@@ -167,14 +199,37 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
         }
     };
 
+    // Trials until a model with `inliers` is missed with probability 1 - confidence.
+    auto trialsFor = [&](int inliers) {
+        const double denom = std::log(1.0 - std::pow((double)inliers / n, min_samples));
+        if (!(denom < 0)) return opt.max_num_trials;
+        const double need = std::log(1.0 - opt.confidence) / denom;
+        if (!(need < opt.max_num_trials)) return opt.max_num_trials;
+        return std::max(opt.min_num_trials, (int)std::ceil(need));
+    };
+
     int max_trials = opt.max_num_trials;
+    if (useful > 0) max_trials = std::min(max_trials, trialsFor(useful));
     int trial = 0;
     std::vector<int> sample;
     sample.reserve(min_samples);
+    std::vector<int> solved_samples(kSolved > 1 ? (size_t)kSolved * min_samples : 0);
+    std::vector<Model> solved((size_t)kSolved * kModels);
+    [[maybe_unused]] int solved_counts[kSolved] = {};
     for (; trial < max_trials; trial++) {
         if (opt.check_interrupt && trial % 32 == 0) opt.check_interrupt();
         const int before = best.num_inliers;
-        if (pooled) {
+        if constexpr (kSolved > 1) {
+            const int slot = trial % kSolved;
+            if (slot == 0) {
+                for (int b = 0; b < kSolved; b++) {
+                    drawSample(sample);
+                    std::copy(sample.begin(), sample.end(), solved_samples.begin() + b * min_samples);
+                }
+                fit(solved_samples.data(), solved.data(), solved_counts);
+            }
+            for (int k = 0; k < solved_counts[slot]; k++) consider(solved[slot * kModels + k]);
+        } else if (pooled) {
             if (trial == ahead_from + (int)ahead.size()) scoreAhead(trial, max_trials);
             for (const Scored& s : ahead[trial - ahead_from])
                 if (s.count > best.num_inliers || (s.count == best.num_inliers && s.score < best.score))
@@ -186,18 +241,7 @@ RansacReport<Model> loransac(int n, int min_samples, const Fit& fit, const Refit
         // Improving the incumbent here lowers the confidence-bound trial count.
         if (opt.lo_iters > 0 && best.num_inliers > before && best.success) localOptimize(1);
 
-        if (best.num_inliers > before) {
-            double w = (double)best.num_inliers / n;
-            double denom = std::log(1.0 - std::pow(w, min_samples));
-            if (denom < 0) {
-                double need = std::log(1.0 - opt.confidence) / denom;
-                int cap = opt.max_num_trials;
-                if (need < opt.max_num_trials) {
-                    cap = std::max(opt.min_num_trials, (int)std::ceil(need));
-                }
-                max_trials = std::min(max_trials, cap);
-            }
-        }
+        if (best.num_inliers > before) max_trials = std::min(max_trials, trialsFor(best.num_inliers));
     }
 
     if (best.success) localOptimize(opt.lo_iters);

@@ -26,8 +26,8 @@ of this file and in the port plan.
   per-pixel / per-feature / per-observation work; the host owns graph
   structure, RANSAC bookkeeping and the mapper's decisions. RANSAC in
   particular stays on the host: thousands of tiny minimal solves with
-  data-dependent control flow. Verification can bottleneck matching even when
-  GPU descriptor matching and disk I/O are mostly idle.
+  data-dependent control flow, four at a time in SIMD lanes. Verification
+  overlaps GPU matching and on eight cores mostly finishes inside it.
 - **Port algorithms, not code.** COLMAP is the reference for behaviour and
   parameter defaults; the implementation is ours, against our own data
   structures. Numerics that had to match are called out in the comments by
@@ -227,7 +227,8 @@ feature/     Sift (GPU), Matcher (GPU), Pairing, PairSelection (GPU),
                of which includes an aliked/ or loma/ header
 geometry/    Essential, EssentialFivePoint, Fundamental, Homography, P3P,
                EPnP, GP3P, KnownRotation, AbsolutePose, Triangulation, TwoView,
-               LinAlg, PolynomialRoots
+               TwoViewSearch (its RANSACs), TwoViewKernels (their SIMD solves
+               and scoring, AVX2 or baseline), LinAlg, PolynomialRoots
 optim/       Ransac   LO-RANSAC with MSAC scoring
 ba/          Problem (model registry + problem layout), Solver (LM, dense
                Cholesky / implicit-Schur PCG), SolverCpu (the same two on the
@@ -1642,7 +1643,7 @@ PASS/FAIL and returns 0/1 — the same convention as `src/backend/tests/`.
 | `sfm_ba_cpu_test` | host bundle adjustment against the written-out normal equations, rigs included | no |
 | `sfm_cholesky_test` | dense GPU Cholesky vs a CPU reference | yes |
 | `sfm_geometry_test` | F, H, E, P3P, EPnP, triangulation, RANSAC, SVD/eigen kernels | no |
-| `sfm_ransac_test` | uniform sampling, confidence bounds, MSAC parity, independent homography fallback, shuffled perspective/fisheye/equirectangular pairs; `--bench` times verification | no |
+| `sfm_ransac_test` | uniform sampling, confidence and useful-inlier bounds, MSAC parity, SIMD kernels against the scalar residuals and each other, independent homography fallback, shuffled perspective/fisheye/equirectangular pairs; `--bench` times verification | no |
 | `sfm_essential_test` | five-point solver, polynomial roots, noisy/outlier estimation, planar and panoramic competition | no |
 | `sfm_calibration_test` | track/graph audits, mapping holdouts, third-view prediction, robust point gradients | no |
 | `sfm_track_policy_test` | association votes, ties, duplicate candidates, completion guard, fusion limits, isolated two-view tracks | no |
@@ -1690,6 +1691,34 @@ also reproduced every primary pair's saved GUI match record byte for byte.
 Peak RSS stayed at 1.19 GiB, and no device buffers changed. The uncapped residual remains
 available to callers that need the full error. Hardware: Ryzen 7 7800X3D,
 eight workers, RTX 5070, GCC 13.3 `-O3`.
+
+Two later changes brought verification under the GPU's matching time. Both are
+in `geometry/TwoViewSearch.h`:
+
+- **Bounded trials.** An epipolar fit under `min_num_inliers` is discarded, and a
+  homography matters only past `max_H_inlier_ratio` of the epipolar inliers, so
+  each search stops once a model that good would have been found. The bounds
+  sit at 0.7 and 0.6 of those counts: at 1.0, 2.6% of one capture's pairs
+  changed from homography to epipolar, and with the slack 0.2%.
+- **SIMD lanes.** `TwoViewKernels` solves four samples per call and screens a
+  model on four correspondences at a time, in double precision. Whatever could
+  beat the incumbent is rescored by the scalar residual. AVX2 is picked at run
+  time, with SSE2, NEON or plain loops below it; `SS_SFM_NO_AVX2=1` forces that
+  fallback. Fused multiply-add stays off in the kernels, and `matches.bin` came
+  out byte for byte the same either way.
+
+| `sfm match`, 7800X3D + RTX 5070 | before | after | SSE2 | `--no-verify` |
+| --- | --- | --- | --- | --- |
+| 185 photos, 3,234 pairs | 4.7 s | 4.2 s | | 4.0 s |
+| 438 video frames, 8,736 pairs | 16.2 s | 6.9 s | 7.0 s | 6.4 s |
+| 1,269 photos, 26,020 pairs | 55.6 s | 20.3 s | 21.9 s | 17.4 s |
+| 470 dual-fisheye frames, 9,147 pairs | 31.6 s | 11.3 s | 13.1 s | 9.2 s |
+
+Over those four runs and a gyro-guided one (35.3 s before, 12.1 s after), 2 of
+49,000 verified pairs were lost and 4 gained, at most 0.2% of a run's changed
+between epipolar and homography, and 96-99.8% kept exactly the inliers they had.
+Changing the RANSAC seed alone moves far more. Five-point verification (`SFM_ESSENTIAL`) gains little, because its
+solver is still scalar.
 
 End-to-end comparisons report registration and geometric agreement with an
 existing reference. `tools/sfm/eval_poses.py` reads
@@ -1864,15 +1893,14 @@ port. Ordered by what blocks the most.
     float image, so a concurrent decode costs 3 B per source pixel rather than
     7, and the pool's byte budget now comes from the machine's RAM instead of a
     fixed 1 GiB. Extraction is GPU-bound again on 21 MP inputs.)
-13. **Verification, fewer model fits.** A pair with no real geometry still runs
-    every RANSAC trial for both F and H. Do *not* re-attempt SPRT for this: it
-    was measured and rejected (residual evaluation is a few percent of RANSAC's
-    cost). The win is in not proposing hopeless pairs. Three cheaper things
-    landed since: an exact early bail in the scoring loop (a model that cannot
-    reach the incumbent's inlier count stops being scored), local optimization
-    *inside* the trial loop rather than only after it (a better incumbent means
-    fewer trials for the same confidence), and a homography residual with no
-    transcendental or square root at all.
+13. **Verification, fewer model fits.** Done: trials are bounded by the inliers a
+    pair needs, and the fits and scoring run in SIMD lanes (see the
+    `sfm_ransac_test --bench` notes above). Scoring was 30-60% of the scalar
+    code's time once its minimal solver stopped using an eigensolve; the "few
+    percent" that got SPRT rejected (D26) was measured before that. Lanes and
+    the exact early bail now cover most of what SPRT would save, so measure
+    again before trying it. What is left is the five-point solver and the
+    gyro-held estimate (`KnownRotation.h`), both scalar.
 14. **Matcher register-blocking**, if it is still bandwidth-bound. Measured:
     the win was in the workgroup *width*, not in registers. A pair's train
     descriptors are streamed through groupshared once per workgroup, so the

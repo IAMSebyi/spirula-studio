@@ -80,13 +80,29 @@ static void checkTransferScoring() {
           "clipped angular transfer preserves MSAC, backward rays and nonfinite rejection");
 }
 
+// Two slopes a sample, solved three samples to a call.
+template <class One>
+struct SlopePairs {
+    static constexpr int kBatch = 3, kModels = 2;
+    const One& one;
+    void operator()(const int* samples, double* models, int* counts) const {
+        for (int b = 0; b < kBatch; b++) {
+            const std::vector<double> m = one({samples[2 * b], samples[2 * b + 1]});
+            counts[b] = (int)m.size();
+            std::copy(m.begin(), m.end(), models + b * kModels);
+        }
+    }
+};
+template <class One>
+SlopePairs(const One&) -> SlopePairs<One>;
+
 // Trials scored ahead on the pool are judged in their order: the same model,
 // mask, score and trial count as one thread's, however soon the search ends.
 static void checkPooledTrials() {
     std::mt19937 rng(91);
     std::normal_distribution<double> g(0, 1);
     std::uniform_real_distribution<double> u(0, 1);
-    bool known = true, report = true;
+    bool known = true, report = true, solved = true;
     int most = 0, few = 0, shortest = 1 << 30, longest = 0;
     const Pose truth{angleAxisToRotation({0.1, -0.3, 0.2}), {0.4, -0.2, 0.7}};
     for (double share : {1.0, 0.85, 0.5, 0.25, 0.08, 0.0})
@@ -123,8 +139,15 @@ static void checkPooledTrials() {
                 const RansacReport<double> p = loransac<double>(n, 2, fit, fit, res, o);
                 o.workers = 8;
                 const RansacReport<double> q = loransac<double>(n, 2, fit, fit, res, o);
-                report &= p.model == q.model && p.inlier_mask == q.inlier_mask && p.num_inliers == q.num_inliers &&
-                          p.score == q.score && p.success == q.success && p.trials == q.trials;
+                const SlopePairs batched{fit};
+                const RansacReport<double> r = loransac<double>(n, 2, batched, fit, res, o);
+                const auto equal = [&](const RansacReport<double>& x) {
+                    return p.model == x.model && p.inlier_mask == x.inlier_mask &&
+                           p.num_inliers == x.num_inliers && p.score == x.score &&
+                           p.success == x.success && p.trials == x.trials;
+                };
+                report &= equal(q);
+                solved &= equal(r);
                 shortest = std::min(shortest, p.trials);
                 longest = std::max(longest, p.trials);
             }
@@ -132,6 +155,133 @@ static void checkPooledTrials() {
           "pooled PnP with the rotation known is one thread's to the bit, on good matches and on noise");
     check(report && shortest == 100 && longest == 700,
           "pooled trials stop where one thread's do, at the fewest and at the budget");
+    check(solved, "samples solved three at a time are judged as if solved one at a time");
+}
+
+// The screens against scoreModel over every padding length, need and kind of model.
+template <class Residual, class Model>
+static bool screenParity(const Residual& residual, const Model& m, double thr2, int& passed) {
+    const int n = residual.c.arrays.n;
+    std::vector<char> mask;
+    int count = 0;
+    const double score = scoreModel(m, n, thr2, residual, mask, count);
+    bool ok = true;
+    for (int need : {0, count / 2, count, count + 1, n + 1}) {
+        double sum = -1;
+        const int got = residual.screen(m, thr2, need, sum);
+        ok &= need > count ? got == -1 : got == count && std::fabs(sum - score) <= 1e-9 * score;
+        passed += got > 0;
+    }
+    return ok;
+}
+
+template <class Point>
+static void checkKernels(const char* space, double noise, double threshold) {
+    using namespace two_view_detail;
+    std::mt19937 rng(77);
+    std::normal_distribution<double> g(0, 1);
+    const bool pixels = std::is_same_v<Point, Vec2>;
+    const auto point = [&](const Vec3& x) {
+        if constexpr (std::is_same_v<Point, Vec2>) return Vec2{900 * x.x / x.z + 800, 900 * x.y / x.z + 500};
+        else return x.normalized();
+    };
+    const Mat3 R = angleAxisToRotation({0.1, -0.2, 0.05});
+    const TwoViewKernels* const sets[] = {&kTwoViewBaseline, twoViewAvx2()};
+    bool fits = true, screens = true, bits = true;
+    int roots = 0, passed = 0;
+    for (int n : {7, 8, 9, 10, 11, 64, 301}) {
+        std::vector<Point> p1, p2;
+        for (int i = 0; i < n; i++) {
+            const Vec3 x{2 * g(rng), 2 * g(rng), 8 + g(rng)};
+            p1.push_back(point(x));
+            p2.push_back(point(mul(R, x) + Vec3{0.5, 0.2, 0.1} + Vec3{g(rng), g(rng), g(rng)} * noise *
+                                                                     (i % 3 ? 1.0 : 100.0)));
+        }
+        std::vector<Mat3> first_f;
+        std::vector<HomographyModel> first_h;
+        for (const TwoViewKernels* set : sets) {
+            if (!set) continue;
+            Correspondences<Point> c(p1, p2);
+            c.kernels = set;
+            std::vector<int> seven, four;
+            for (int lane = 0; lane < kTwoViewLanes; lane++) {
+                for (int k = 0; k < 7; k++) seven.push_back((lane * 3 + k) % n);
+                for (int k = 0; k < 4; k++) four.push_back((lane * 3 + k) % n);
+            }
+            Mat3 F[12];
+            HomographyModel H[4];
+            int counts[4], ones[4];
+            const EpipolarFit<Point> solve_f(c);
+            const HomographyFit<Point> solve_h(c);
+            solve_f(seven.data(), F, counts);
+            solve_h(four.data(), H, ones);
+            const EpipolarResidual<Point> f_res{c};
+            const TransferResidual<Point> h_res{c, threshold * threshold};
+            std::vector<Mat3> models{Mat3{}, mat3Identity()};
+            std::vector<HomographyModel> maps{{Mat3{}, Mat3{}}, {}};
+            for (int lane = 0; lane < 4; lane++) {
+                fits &= counts[lane] >= 1 && ones[lane] == 1;
+                roots += counts[lane];
+                for (int r = 0; r < counts[lane]; r++) {
+                    const Mat3& M = F[3 * lane + r];
+                    models.push_back(M);
+                    f_res.prepare(M);
+                    for (int k = 0; k < 7; k++) fits &= f_res(M, seven[7 * lane + k]) < 1e-12 * threshold;
+                    const Svd3 svd = svd3(M);
+                    fits &= svd.s.z < 1e-6 * svd.s.x;
+                }
+                maps.push_back(H[lane]);
+                // A noisy sample may map a ray backwards, which the residual rejects.
+                for (int k = 0; k < 4; k++) {
+                    const int i = four[4 * lane + k];
+                    const Vec3 a{p1[i].x, p1[i].y, axisZ(p1[i])}, b{p2[i].x, p2[i].y, axisZ(p2[i])};
+                    const Vec3 there = mul(H[lane].H, a).normalized(), back = mul(H[lane].Hinv, b).normalized();
+                    fits &= there.cross(b.normalized()).norm() + back.cross(a.normalized()).norm() < 1e-9;
+                }
+            }
+            Mat3 bad = models.back();
+            bad[4] = std::numeric_limits<double>::quiet_NaN();
+            models.push_back(bad);
+            maps.push_back({maps.back().H, bad});
+            for (const Mat3& M : models) screens &= screenParity(f_res, M, threshold * threshold, passed);
+            for (const auto& M : maps) screens &= screenParity(h_res, M, threshold * threshold, passed);
+
+            if (set == &kTwoViewBaseline) {
+                first_f.assign(F, F + 12);
+                first_h.assign(H, H + 4);
+                continue;
+            }
+            for (int lane = 0; lane < 4; lane++) {
+                for (int r = 0; r < counts[lane]; r++) bits &= F[3 * lane + r] == first_f[3 * lane + r];
+                bits &= H[lane].H == first_h[lane].H && H[lane].Hinv == first_h[lane].Hinv;
+            }
+        }
+    }
+    std::printf("%s kernels: %d epipolar roots, %d screened models kept, AVX2 %s\n", space, roots, passed,
+                sets[1] ? "compared" : "not available");
+    check(fits && roots > 0, pixels ? "pixel solves pass through their samples" : "bearing solves pass through their samples");
+    check(screens && passed > 0, pixels ? "pixel screens count what the scalar residuals do"
+                                        : "bearing screens count what the scalar residuals do");
+    check(bits, pixels ? "pixel solves are the same bits at every instruction set"
+                       : "bearing solves are the same bits at every instruction set");
+}
+
+static void checkUsefulFloor() {
+    const auto fit = [](const std::vector<int>& s) { return std::vector<int>{s[0] < 30 ? 30 : 12}; };
+    const auto res = [](int reach, int i) { return i < reach ? 0.0 : 2.0; };
+    RansacOptions o;
+    o.max_error = 1;
+    o.max_num_trials = 5000;
+    o.min_useful_inliers = 31;
+    auto report = loransac<int>(100, 4, fit, fit, res, o);
+    // ln(0.001) / ln(1 - 0.31^4) = 744.5
+    check(!report.success && report.num_inliers == 0 && report.trials == 745,
+          "a search ends where a useful model would have been found, and returns no lesser one");
+    o.min_useful_inliers = 30;
+    report = loransac<int>(100, 4, fit, fit, res, o);
+    check(report.success && report.num_inliers == 30, "a model at the useful count is returned");
+    o.min_useful_inliers = 101;
+    check(loransac<int>(100, 4, fit, fit, res, o).trials == 0, "too few points for a useful model cost nothing");
 }
 
 static void checkRansac() {
@@ -324,6 +474,9 @@ int main(int argc, char** argv) {
         checkRansac();
         checkPooledTrials();
         checkDifficultPair();
+        checkKernels<Vec2>("pixel", 0.005, 3);
+        checkKernels<Vec3>("bearing", 0.005, 0.003);
+        checkUsefulFloor();
     }
     checkCameras(bench);
     return failures ? 1 : 0;
